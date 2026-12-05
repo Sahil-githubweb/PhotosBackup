@@ -124,6 +124,11 @@ struct PhotosUploader {
                     level: .warning
                 )
             }
+            if checkpoint == nil, !options.skipsDuplicateCheck,
+               let mediaKey = try await Self.existingMediaKey(for: source, exporter: exporter,
+                                                              client: client, emit: emit) {
+                return .alreadyBackedUp(mediaKey: mediaKey)
+            }
             if checkpoint == nil {
                 await emit(.state(.exporting))
                 let media: ExportedMedia
@@ -315,6 +320,47 @@ struct PhotosUploader {
                                       client: client, model: model)
             }
             return outcome
+        }
+    }
+
+    /// Looks a library item up in Google Photos by the hash of its bytes
+    /// before a full copy is staged for upload, so an item already in the
+    /// account settles without writing that copy. The hash comes from the
+    /// cache when this version of the file was read before, so a re-check
+    /// usually costs one small request per item.
+    ///
+    /// Never downloads from iCloud: an item not on the device goes the usual
+    /// way, which downloads it once and remembers its hash for next time.
+    /// Nil means "go the usual way" for any reason, including a lookup that
+    /// failed; the staged copy is hashed and checked again there anyway.
+    static func existingMediaKey(for source: MediaSource, exporter: MediaExporter, client: GPMCClient,
+                                 emit: @escaping UploadEventSink) async throws -> String? {
+        do {
+            guard source.queueDeduplicationKey != nil else { return nil }
+            await emit(.state(.checkingDuplicate))
+            guard let hash = try await exporter.contentHash(of: source, allowsNetworkAccess: false) else { return nil }
+            try Task.checkCancellation()
+            guard let mediaKey = try await client.remoteMediaKey(forSHA1: hash) else { return nil }
+            DiagnosticEventLog.shared.record(
+                "upload",
+                "An item was already in Google Photos, found by its hash before copying it, so it was not uploaded"
+            )
+            return mediaKey
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch is MediaExporter.Failure {
+            // Not on the device, gone, or nothing to back up: the usual path
+            // reports each of these the way it always has.
+            if Task.isCancelled { throw CancellationError() }
+            return nil
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            DiagnosticEventLog.shared.record(
+                "upload",
+                "The early duplicate check could not run (\(error.localizedDescription)), so the item is being prepared as usual",
+                level: .warning
+            )
+            return nil
         }
     }
 

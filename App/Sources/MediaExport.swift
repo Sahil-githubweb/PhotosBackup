@@ -111,9 +111,11 @@ actor MediaExporter {
     static let directoryName = "gpmc-uploads"
 
     private let folders: PickedFolderStore
+    private let hashes: ContentHashCache
 
-    init(folders: PickedFolderStore = .shared) {
+    init(folders: PickedFolderStore = .shared, hashes: ContentHashCache = .shared) {
         self.folders = folders
+        self.hashes = hashes
     }
 
     static var root: URL {
@@ -297,20 +299,14 @@ actor MediaExporter {
     }
 
     private func exportAsset(_ identifier: String, allowsNetworkAccess: Bool) async throws -> ExportedMedia {
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: .includingBurstFrames).firstObject else {
-            throw Failure.missingAsset
-        }
-        let resources = PHAssetResource.assetResources(for: asset)
-        let preferred = Self.uploadResourceTypes(for: asset.mediaType, edited: asset.hasAdjustments)
-        guard let resource = preferred.compactMap({ type in resources.first { $0.type == type } }).first else {
-            throw resources.isEmpty ? Failure.noResource : Failure.liveOnly
-        }
-        let original = resources.first { $0.type == .photo || $0.type == .video }?.originalFilename
-        let filename = Self.uploadFilename(original: original, rendition: resource.originalFilename)
+        let source = MediaSource.asset(localIdentifier: identifier)
+        guard let found = try await libraryResource(for: source) else { throw Failure.noResource }
         // Read before the copy: an edit landing mid-copy then leaves the older
         // mark on record, so the next scan re-checks the asset.
-        let editMark = asset.editMark
-        var media = try await stage(resource, as: filename, of: asset, allowsNetworkAccess: allowsNetworkAccess)
+        let editMark = found.asset.editMark
+        var media = try await stage(found.resource, as: found.filename, of: found.asset,
+                                    allowsNetworkAccess: allowsNetworkAccess,
+                                    hashKey: Self.hashKey(for: source, found))
         media.editMark = editMark
         return media
     }
@@ -330,18 +326,7 @@ actor MediaExporter {
     /// original's name. Any other stacked edit settles without an upload: the
     /// Google Photos app is only known to check this version for its own.
     private func exportEditBase(_ identifier: String, allowsNetworkAccess: Bool) async throws -> ExportedMedia {
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: .includingBurstFrames).firstObject else {
-            throw Failure.missingAsset
-        }
-        let resources = PHAssetResource.assetResources(for: asset)
-        guard let base = resources.first(where: { $0.type == .adjustmentBasePhoto }),
-              let adjustment = resources.first(where: { $0.type == .adjustmentData }),
-              await Self.adjustmentFormat(of: adjustment) == Self.googlePhotosEditFormat else {
-            throw Failure.noEditBase
-        }
-        let original = resources.first { $0.type == .photo }?.originalFilename
-        let filename = Self.uploadFilename(original: original, rendition: base.originalFilename)
-        return try await stage(base, as: filename, of: asset, allowsNetworkAccess: allowsNetworkAccess)
+        try await stageLibrarySource(.editBase(localIdentifier: identifier), allowsNetworkAccess: allowsNetworkAccess)
     }
 
     /// Whether a video keeps an original apart from what `.asset` uploads.
@@ -351,14 +336,7 @@ actor MediaExporter {
 
     /// The unedited file of an edited video, under its own name.
     private func exportVideoOriginal(_ identifier: String, allowsNetworkAccess: Bool) async throws -> ExportedMedia {
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: .includingBurstFrames).firstObject else {
-            throw Failure.missingAsset
-        }
-        guard Self.hasVideoOriginal(asset),
-              let original = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .video }) else {
-            throw Failure.noVideoOriginal
-        }
-        return try await stage(original, as: original.originalFilename, of: asset, allowsNetworkAccess: allowsNetworkAccess)
+        try await stageLibrarySource(.videoOriginal(localIdentifier: identifier), allowsNetworkAccess: allowsNetworkAccess)
     }
 
     /// Whether a photo keeps an unedited original apart from what `.asset` uploads.
@@ -368,14 +346,96 @@ actor MediaExporter {
 
     /// The unedited file of an edited photo, under its own name (issue #33).
     private func exportPhotoOriginal(_ identifier: String, allowsNetworkAccess: Bool) async throws -> ExportedMedia {
+        try await stageLibrarySource(.photoOriginal(localIdentifier: identifier), allowsNetworkAccess: allowsNetworkAccess)
+    }
+
+    /// One library resource a queue item uploads, as `export` picks it.
+    struct LibraryResource {
+        let asset: PHAsset
+        let resource: PHAssetResource
+        let filename: String
+    }
+
+    /// Picks the file a library source uploads. `export` and `contentHash`
+    /// both go through here, so the early duplicate check always hashes
+    /// exactly the bytes a real upload would send. Nil for sources that are
+    /// not a single library resource (picked items, files, folders, and Live
+    /// Photo motion, which is looked up differently).
+    private func libraryResource(for source: MediaSource) async throws -> LibraryResource? {
+        let identifier: String
+        switch source {
+        case .asset(let id), .editBase(let id), .videoOriginal(let id), .photoOriginal(let id):
+            identifier = id
+        default:
+            return nil
+        }
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: .includingBurstFrames).firstObject else {
             throw Failure.missingAsset
         }
-        guard Self.hasPhotoOriginal(asset),
-              let original = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .photo }) else {
-            throw Failure.noPhotoOriginal
+        let resources = PHAssetResource.assetResources(for: asset)
+        switch source {
+        case .asset:
+            let preferred = Self.uploadResourceTypes(for: asset.mediaType, edited: asset.hasAdjustments)
+            guard let resource = preferred.compactMap({ type in resources.first { $0.type == type } }).first else {
+                throw resources.isEmpty ? Failure.noResource : Failure.liveOnly
+            }
+            let original = resources.first { $0.type == .photo || $0.type == .video }?.originalFilename
+            return LibraryResource(asset: asset, resource: resource,
+                                   filename: Self.uploadFilename(original: original, rendition: resource.originalFilename))
+        case .editBase:
+            guard let base = resources.first(where: { $0.type == .adjustmentBasePhoto }),
+                  let adjustment = resources.first(where: { $0.type == .adjustmentData }),
+                  await Self.adjustmentFormat(of: adjustment) == Self.googlePhotosEditFormat else {
+                throw Failure.noEditBase
+            }
+            let original = resources.first { $0.type == .photo }?.originalFilename
+            return LibraryResource(asset: asset, resource: base,
+                                   filename: Self.uploadFilename(original: original, rendition: base.originalFilename))
+        case .videoOriginal:
+            guard Self.hasVideoOriginal(asset),
+                  let original = resources.first(where: { $0.type == .video }) else {
+                throw Failure.noVideoOriginal
+            }
+            return LibraryResource(asset: asset, resource: original, filename: original.originalFilename)
+        case .photoOriginal:
+            guard Self.hasPhotoOriginal(asset),
+                  let original = resources.first(where: { $0.type == .photo }) else {
+                throw Failure.noPhotoOriginal
+            }
+            return LibraryResource(asset: asset, resource: original, filename: original.originalFilename)
+        default:
+            return nil
         }
-        return try await stage(original, as: original.originalFilename, of: asset, allowsNetworkAccess: allowsNetworkAccess)
+    }
+
+    private func stageLibrarySource(_ source: MediaSource, allowsNetworkAccess: Bool) async throws -> ExportedMedia {
+        guard let found = try await libraryResource(for: source) else { throw Failure.noResource }
+        return try await stage(found.resource, as: found.filename, of: found.asset,
+                               allowsNetworkAccess: allowsNetworkAccess,
+                               hashKey: Self.hashKey(for: source, found))
+    }
+
+    private static func hashKey(for source: MediaSource, _ found: LibraryResource) -> String? {
+        guard let item = source.queueDeduplicationKey else { return nil }
+        return ContentHashCache.key(item: item, resourceType: found.resource.type.rawValue,
+                                    filename: found.resource.originalFilename,
+                                    editMark: found.asset.editMark, modified: found.asset.modificationDate)
+    }
+
+    /// SHA-1 of exactly the bytes `export` would stage for `source`, without
+    /// staging a copy: from the hash cache when this version of the file was
+    /// read before, otherwise streamed straight from the photo library. Nil
+    /// for sources `libraryResource` does not cover.
+    ///
+    /// Throws `iCloudDownloadRequired` when the file is not on the device and
+    /// `allowsNetworkAccess` is false; the caller then stages it as usual.
+    func contentHash(of source: MediaSource, allowsNetworkAccess: Bool) async throws -> Data? {
+        guard let found = try await libraryResource(for: source) else { return nil }
+        let key = Self.hashKey(for: source, found)
+        if let key, let cached = await hashes.hash(for: key) { return cached }
+        let hash = try await Self.sha1(of: found.resource, allowsNetworkAccess: allowsNetworkAccess)
+        if let key { await hashes.store(hash, for: key) }
+        return hash
     }
 
     /// `adjustmentFormatIdentifier` from an asset's adjustment plist, or nil.
@@ -416,16 +476,25 @@ actor MediaExporter {
         return media
     }
 
+    /// With a `hashKey`, the file is hashed as it is written and the hash is
+    /// remembered, so a later check of this version needs no read at all.
     private func stage(_ resource: PHAssetResource, as filename: String, of asset: PHAsset,
-                       allowsNetworkAccess: Bool) async throws -> ExportedMedia {
+                       allowsNetworkAccess: Bool, hashKey: String? = nil) async throws -> ExportedMedia {
         let destination = try Self.stage(named: filename)
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = allowsNetworkAccess
+        let hasher = hashKey == nil ? nil : StreamingSHA1()
+        var observe: (@Sendable (Data) -> Void)? = nil
+        if let hasher { observe = { data in hasher.update(data) } }
         do {
-            try await PHAssetResourceManager.default().writeData(for: resource, toFile: destination, options: options)
+            try await PHAssetResourceManager.default().writeData(for: resource, toFile: destination, options: options,
+                                                                 observe: observe)
         } catch {
             try? FileManager.default.removeItem(at: destination.deletingLastPathComponent())
             throw Self.readFailure(error, allowsNetworkAccess: allowsNetworkAccess)
+        }
+        if let hashKey, let hasher {
+            await hashes.store(hasher.finalize(), for: hashKey)
         }
         do {
             return try describe(destination, filename: filename,
@@ -509,7 +578,9 @@ enum MediaLibrary {
 }
 
 extension PHAssetResourceManager {
-    func writeData(for resource: PHAssetResource, toFile url: URL, options: PHAssetResourceRequestOptions) async throws {
+    /// `observe` sees each chunk after it is written, on PhotoKit's queue.
+    func writeData(for resource: PHAssetResource, toFile url: URL, options: PHAssetResourceRequestOptions,
+                   observe: (@Sendable (Data) -> Void)? = nil) async throws {
         guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
             throw CocoaError(.fileWriteUnknown)
         }
@@ -520,7 +591,7 @@ extension PHAssetResourceManager {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 let requestID = self.requestData(for: resource, options: options) { data in
-                    do { try handle.write(contentsOf: data) }
+                    do { try handle.write(contentsOf: data); observe?(data) }
                     catch { writeFailure.record(error); cancellation.cancel() }
                 } completionHandler: { error in
                     if let failure = writeFailure.error { continuation.resume(throwing: failure) }
