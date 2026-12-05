@@ -532,6 +532,12 @@ actor GPMCClient {
         return (Data(hasher.finalize()), size)
     }
 
+    /// Whether the account already holds a file with this SHA-1, and its media
+    /// key if so. Lets the app check a file before staging a copy to upload.
+    func remoteMediaKey(forSHA1 hash: Data) async throws -> String? {
+        try await remoteMediaKey(sha1: hash)
+    }
+
     /// `PhotosReadItemsByContentHash`. A Live Photo motion is looked up with
     /// `sha1MediaType` PhodeoMovie (2); it then resolves to the Live Photo's
     /// item only when the motion is attached to it.
