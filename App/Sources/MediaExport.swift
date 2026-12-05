@@ -44,6 +44,20 @@ enum MediaSource: Equatable, Sendable {
     case folderFile(folderID: String, relativePath: String)
 }
 
+extension MediaSource {
+    /// Names the library items the early duplicate check and the hash cache
+    /// cover; nil for every other source.
+    var contentHashItemKey: String? {
+        switch self {
+        case .asset(let id): return "asset:" + id
+        case .editBase(let id): return "editbase:" + id
+        case .videoOriginal(let id): return "videooriginal:" + id
+        case .photoOriginal(let id): return "photooriginal:" + id
+        default: return nil
+        }
+    }
+}
+
 extension PHFetchOptions {
     /// Every frame of a burst, not only the one Photos shows. PhotoKit leaves
     /// the other frames out by default, and the Google Photos app counts a
@@ -416,7 +430,7 @@ actor MediaExporter {
     }
 
     private static func hashKey(for source: MediaSource, _ found: LibraryResource) -> String? {
-        guard let item = source.queueDeduplicationKey else { return nil }
+        guard let item = source.contentHashItemKey else { return nil }
         return ContentHashCache.key(item: item, resourceType: found.resource.type.rawValue,
                                     filename: found.resource.originalFilename,
                                     editMark: found.asset.editMark, modified: found.asset.modificationDate)

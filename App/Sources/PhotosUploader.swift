@@ -336,7 +336,7 @@ struct PhotosUploader {
     static func existingMediaKey(for source: MediaSource, exporter: MediaExporter, client: GPMCClient,
                                  emit: @escaping UploadEventSink) async throws -> String? {
         do {
-            guard source.queueDeduplicationKey != nil else { return nil }
+            guard source.contentHashItemKey != nil else { return nil }
             await emit(.state(.checkingDuplicate))
             guard let hash = try await exporter.contentHash(of: source, allowsNetworkAccess: false) else { return nil }
             try Task.checkCancellation()
