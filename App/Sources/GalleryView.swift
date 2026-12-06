@@ -392,35 +392,10 @@ struct PhotoDetailView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(badge.color)
             }
-            ToolbarItemGroup(placement: .bottomBar) {
-                Button { showInfo = true } label: { Image(systemName: "info.circle") }
-                    .accessibilityLabel("Info")
-                Spacer()
-                if asset.mediaType == .image {
-                    Button("Edit") { showEditor = true }
-                        .disabled(isWorking)
-                }
-                Spacer()
-                Menu {
-                    Button {
-                        backUpNow()
-                    } label: {
-                        Label("Back Up Now", systemImage: "arrow.up.circle")
-                    }
-                    if asset.hasAdjustments && asset.mediaType == .image {
-                        Button(role: .destructive) {
-                            Task { await revert() }
-                        } label: {
-                            Label("Revert to Original", systemImage: "arrow.uturn.backward")
-                        }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-                .accessibilityLabel("More")
-                .disabled(isWorking)
-            }
         }
+        // A bar of its own rather than a bottom toolbar: inside the tab view
+        // the tab bar covers a bottom toolbar, so Edit never appeared.
+        .safeAreaInset(edge: .bottom) { actionBar }
         .task(id: asset.localIdentifier + (asset.modificationDate?.description ?? "")) { await load() }
         .onDisappear { player?.pause() }
         .sheet(isPresented: $showInfo) {
@@ -439,6 +414,49 @@ struct PhotoDetailView: View {
         } message: {
             Text(message ?? "")
         }
+    }
+
+    private var actionBar: some View {
+        HStack(spacing: 0) {
+            barButton("Info", symbol: "info.circle") { showInfo = true }
+            if asset.mediaType == .image {
+                barButton("Edit", symbol: "slider.horizontal.3") { showEditor = true }
+                    .disabled(isWorking || image == nil)
+            }
+            Menu {
+                Button {
+                    backUpNow()
+                } label: {
+                    Label("Back Up Now", systemImage: "arrow.up.circle")
+                }
+                if asset.hasAdjustments && asset.mediaType == .image {
+                    Button(role: .destructive) {
+                        Task { await revert() }
+                    } label: {
+                        Label("Revert to Original", systemImage: "arrow.uturn.backward")
+                    }
+                }
+            } label: {
+                barLabel("More", symbol: "ellipsis.circle")
+            }
+            .disabled(isWorking)
+        }
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+    }
+
+    private func barButton(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { barLabel(title, symbol: symbol) }
+    }
+
+    private func barLabel(_ title: String, symbol: String) -> some View {
+        VStack(spacing: 3) {
+            Image(systemName: symbol).font(.title3)
+            Text(title).font(.caption2.weight(.medium))
+        }
+        .foregroundStyle(.white)
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
     }
 
     private func load() async {
