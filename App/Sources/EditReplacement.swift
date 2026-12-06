@@ -68,7 +68,7 @@ final class EditReplacementCoordinator: ObservableObject {
     private var processAgain = false
     private var subscription: AnyCancellable?
 
-    static var defaultURL: URL {
+    nonisolated static var defaultURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("pending-edit-replacements.json")
     }
