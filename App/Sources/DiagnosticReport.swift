@@ -130,6 +130,7 @@ enum DiagnosticReportBuilder {
               ? "off"
               : "\(DailyUploadBudget.formatBytes(preferences.dailyUploadLimitBytes)) (used today: \(DailyUploadBudget.formatBytes(automaticBackup.dailyBudget.usedTodayBytes)))")
         field("Back up edited photo originals", preferences.backUpEditedPhotoOriginals)
+        field("Replace Google copy after editing", preferences.replaceGoogleCopyAfterEditing)
         field("Wake on location change", preferences.significantLocationWake)
         field("Simultaneous uploads", preferences.concurrentUploads)
         field("Storage Saver", preferences.storageSaver)

@@ -68,6 +68,7 @@ final class BackupPreferences: ObservableObject {
         static let useQuota = "backup.useQuota"
         static let backUpLivePhotoMotion = "backup.livePhotoMotion"
         static let backUpEditedPhotoOriginals = "backup.editedPhotoOriginals"
+        static let replaceGoogleCopyAfterEditing = "backup.replaceGoogleCopyAfterEditing"
         static let keepAliveEnabled = "backup.keepAlive.enabled"
         static let keepAliveMode = "backup.keepAlive.mode"
         static let albumsFromLibrary = "backup.albumsFromLibrary"
@@ -91,6 +92,10 @@ final class BackupPreferences: ObservableObject {
     /// Opt-in upload of the unedited `.photo` resource alongside the rendered
     /// edit for edited photos (issue #33).
     @Published var backUpEditedPhotoOriginals: Bool { didSet { defaults.set(backUpEditedPhotoOriginals, forKey: Key.backUpEditedPhotoOriginals) } }
+    /// After a photo is edited in this app and its edited version is in Google
+    /// Photos, move the version it replaced to Google Photos' Trash. Off by
+    /// default: it changes what is in the account, not only what is added.
+    @Published var replaceGoogleCopyAfterEditing: Bool { didSet { defaults.set(replaceGoogleCopyAfterEditing, forKey: Key.replaceGoogleCopyAfterEditing) } }
     /// Keep the app running in the background while work is queued. See
     /// `BackgroundKeepAlive`.
     @Published var keepAliveEnabled: Bool { didSet { defaults.set(keepAliveEnabled, forKey: Key.keepAliveEnabled) } }
@@ -140,6 +145,7 @@ final class BackupPreferences: ObservableObject {
         // Off until asked for: uploading an extra copy of every edited photo
         // adds visible duplicates in Google Photos for users who don't want them.
         backUpEditedPhotoOriginals = defaults.bool(forKey: Key.backUpEditedPhotoOriginals)
+        replaceGoogleCopyAfterEditing = defaults.bool(forKey: Key.replaceGoogleCopyAfterEditing)
         // On unless turned off: without it iOS suspends the app seconds after
         // it leaves the foreground, which is the most reported problem. Silent
         // audio needs no permission, and it stops once the queue cannot move.

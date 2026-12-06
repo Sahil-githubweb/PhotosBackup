@@ -409,6 +409,11 @@ actor GPMCClient {
     // name -> album key record (`GoogleAlbumRegistry`).
     private static let createAlbumMethod = "8386163679468898444"
     private static let addToAlbumMethod = "484917746253879292"
+    // Move to trash (gpmc @ api.py move_remote_media_to_trash). Sent without
+    // the extension headers, as gpmc sends it.
+    private static let trashMethod = "17490284929287180316"
+    /// The Android Photos version code the user agent carries.
+    static let clientVersionCode: UInt64 = 49029607
     /// Only some photosdata-pa calls carry these. `doCommitRequest`,
     /// `CreateAlbum` and `AddMediaToAlbum` set them upstream;
     /// `FindRemoteMediaByHash` deliberately does not, and sending them on the
@@ -536,6 +541,37 @@ actor GPMCClient {
     /// key if so. Lets the app check a file before staging a copy to upload.
     func remoteMediaKey(forSHA1 hash: Data) async throws -> String? {
         try await remoteMediaKey(sha1: hash)
+    }
+
+    /// The key Google's trash call names an item by: the SHA-1 of its bytes in
+    /// URL-safe base64 without padding (gpmc `utils.urlsafe_base64`).
+    static func dedupKey(sha1 hash: Data) -> String {
+        hash.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    /// Body of the move-to-trash call, field for field as gpmc
+    /// `move_remote_media_to_trash` sends it: 2 = 1, 3 = the dedup keys,
+    /// 4 = 1, 8 = an empty field mask, 9 = the client version.
+    static func trashRequestBody(dedupKeys: [String]) -> Data {
+        var body = Proto.int(2, 1)
+        for key in dedupKeys { body += Proto.string(3, key) }
+        body += Proto.int(4, 1)
+        let mask = Proto.bytes(2, Data()) + Proto.bytes(3, Proto.bytes(1, Data()))
+            + Proto.bytes(4, Data()) + Proto.bytes(5, Proto.bytes(1, Data()))
+        body += Proto.bytes(8, Proto.bytes(4, mask))
+        body += Proto.bytes(9, Proto.int(1, 5) + Proto.bytes(2, Proto.int(1, Self.clientVersionCode) + Proto.string(2, "28")))
+        return body
+    }
+
+    /// Move the items holding these exact bytes to Google Photos' Trash, where
+    /// they stay recoverable (60 days, per Google). Never deletes permanently.
+    func moveToTrash(sha1Hashes: [Data]) async throws {
+        let keys = sha1Hashes.filter { $0.count == 20 }.map { Self.dedupKey(sha1: $0) }
+        guard !keys.isEmpty else { return }
+        _ = try await rpc(Self.trashMethod, body: Self.trashRequestBody(dedupKeys: keys), operation: "moving to trash")
     }
 
     /// `PhotosReadItemsByContentHash`. A Live Photo motion is looked up with
