@@ -10,6 +10,8 @@ struct PhotosBackupApp: App {
     @StateObject private var preferences: BackupPreferences
     @StateObject private var albums: PhotoAlbumStore
     @StateObject private var dailyBudget: DailyUploadTracker
+    @StateObject private var editReplacement: EditReplacementCoordinator
+    private let exporter: MediaExporter
     @Environment(\.scenePhase) private var scenePhase
     private let network: NetworkPolicyMonitor
     private let power: PowerPolicyMonitor
@@ -38,6 +40,10 @@ struct PhotosBackupApp: App {
             power: power,
             dailyBudget: dailyBudget
         )
+        let editReplacement = EditReplacementCoordinator(exporter: stack.exporter) { [weak account = stack.account] in
+            account?.currentClient()
+        }
+        editReplacement.observe(stack.queue)
         BackgroundFileUploadTransport.shared.setEventsDrainer { [weak automaticBackup] in
             await automaticBackup?.handleBackgroundURLSessionEvents()
         }
@@ -51,6 +57,8 @@ struct PhotosBackupApp: App {
         _preferences = StateObject(wrappedValue: preferences)
         _albums = StateObject(wrappedValue: albums)
         _dailyBudget = StateObject(wrappedValue: dailyBudget)
+        _editReplacement = StateObject(wrappedValue: editReplacement)
+        self.exporter = stack.exporter
         self.network = network
         self.power = power
         self.automaticBackup = automaticBackup
@@ -83,12 +91,15 @@ struct PhotosBackupApp: App {
                 .environmentObject(albums)
                 .environmentObject(dailyBudget)
                 .environmentObject(automaticBackup)
+                .environmentObject(editReplacement)
+                .environment(\.mediaExporter, exporter)
                 .task { await automaticBackup.start() }
                 .onChange(of: scenePhase) { phase in
                     switch phase {
                     case .active:
                         AppSessionTracker.note(.active)
                         automaticBackup.applicationDidBecomeActive()
+                        Task { await editReplacement.process() }
                     case .inactive:
                         AppSessionTracker.note(.inactive)
                     case .background:

@@ -39,6 +39,12 @@ private struct MainAppView: View {
                 .tabItem { Label("Home", systemImage: "house.fill") }
                 .tag(0)
 
+            // Tag 4 rather than renumbering: the Home screen's account button
+            // jumps to Settings by its tag, 3.
+            GalleryView()
+                .tabItem { Label("Photos", systemImage: "photo.on.rectangle") }
+                .tag(4)
+
             FolderSelectionView()
                 .tabItem { Label("Albums", systemImage: "rectangle.stack.fill") }
                 .tag(1)

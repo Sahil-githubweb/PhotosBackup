@@ -7,7 +7,7 @@ import Foundation
 final class PhotosStack {
     let account: PhotosAccount
     let queue: UploadQueue
-    private let exporter: MediaExporter
+    let exporter: MediaExporter
     private var startTask: Task<Void, Never>?
 
     init(store: CredentialStore = CredentialStore(), exporter: MediaExporter = MediaExporter()) {
