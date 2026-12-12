@@ -348,6 +348,10 @@ struct PhotosUploader {
             return mediaKey
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as GPMCError where error.kind == .server(429) {
+            // Google's per-minute limit: copying the file and asking again
+            // would only hit it harder. Let the queue pause instead.
+            throw error
         } catch is MediaExporter.Failure {
             // Not on the device, gone, or nothing to back up: the usual path
             // reports each of these the way it always has.

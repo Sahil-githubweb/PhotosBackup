@@ -205,6 +205,9 @@ enum DiagnosticReportBuilder {
 
         section("Background URL session")
         field("Session identifier", BackgroundFileUploadTransport.sessionIdentifier)
+        field("Background sessions", BackgroundTransferAvailability.isUnavailable
+              ? "refused by iOS for this copy of the app; uploads use a normal connection"
+              : "available")
         field("Task states", transfers.taskStates.isEmpty ? "no tasks" : transfers.taskStates.keys.sorted().map { "\($0)=\(transfers.taskStates[$0]!)" }.joined(separator: ", "))
         field("Bytes sent", DiagnosticProcessInfo.bytes(transfers.bytesSent))
         field("Bytes expected", DiagnosticProcessInfo.bytes(transfers.bytesExpected))

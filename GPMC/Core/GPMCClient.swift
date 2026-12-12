@@ -152,6 +152,98 @@ struct FileUploadResult: @unchecked Sendable {
 /// Transport seam for the file PUT. Background URL sessions cannot use the
 /// async upload convenience API or URLProtocol, so the app supplies a delegate-
 /// driven implementation while unit tests retain this foreground implementation.
+/// Records, for the whole process, that iOS will not run background URL
+/// sessions for this app. That happens when the app runs as a guest inside
+/// another app (LiveContainer, for one): iOS answers every background upload
+/// with URLError -995 (a background session needs a shared container) or -996
+/// (the session belongs to another process). Uploads then run in a normal
+/// session instead, which works for as long as the app is kept running.
+///
+/// The finding is kept for the install it was made in, keyed by the app's
+/// bundle path, so the next launch starts in the right mode. A normal install
+/// lives at a different path and starts out trying background sessions again.
+enum BackgroundTransferAvailability {
+    private static let lock = NSLock()
+    private static let defaultsKey = "transport.backgroundSessionsUnavailableAtPath"
+    private static var unavailable: Bool = {
+        UserDefaults.standard.string(forKey: defaultsKey) == Bundle.main.bundlePath
+    }()
+
+    static var isUnavailable: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return unavailable
+    }
+
+    /// The URL error codes that mean the background session itself cannot be
+    /// used, as opposed to one transfer failing.
+    static func meansSessionUnusable(_ code: Int?) -> Bool {
+        code == NSURLErrorBackgroundSessionRequiresSharedContainer
+            || code == NSURLErrorBackgroundSessionInUseByAnotherProcess
+    }
+
+    /// Returns true the first time, so the caller logs the switch once.
+    @discardableResult
+    static func markUnavailable() -> Bool {
+        lock.lock()
+        let first = !unavailable
+        unavailable = true
+        lock.unlock()
+        if first { UserDefaults.standard.set(Bundle.main.bundlePath, forKey: defaultsKey) }
+        return first
+    }
+}
+
+/// Thrown by a background transport when iOS refuses the session as a whole,
+/// so the client can send the same file through a normal session instead.
+struct BackgroundSessionUnavailableError: Error {}
+
+/// Spaces out calls to Google's Photos RPC service. Google limits how many of
+/// these calls one account may make per minute (HTTP 429, "PhotosFeService RPC
+/// calls per minute per user"). With several uploads at once, each doing a
+/// hash check before it starts, the queue used to hit that limit and then sit
+/// out a pause of up to ten minutes. Calls now take turns at an interval that
+/// widens after a 429 and narrows again while calls succeed.
+actor RequestPacer {
+    /// Under unit tests, which answer from stubs, calls are not spaced.
+    static let photosRPC: RequestPacer = NSClassFromString("XCTestCase") == nil
+        ? RequestPacer(startingInterval: 0.4, minimumInterval: 0.2, maximumInterval: 6)
+        : RequestPacer(startingInterval: 0, minimumInterval: 0, maximumInterval: 0)
+
+    private let minimumInterval: TimeInterval
+    private let maximumInterval: TimeInterval
+    private(set) var interval: TimeInterval
+    private var nextSlot = Date.distantPast
+    private var successesSinceChange = 0
+    private static let successesBeforeSpeedingUp = 40
+
+    init(startingInterval: TimeInterval, minimumInterval: TimeInterval, maximumInterval: TimeInterval) {
+        self.interval = startingInterval
+        self.minimumInterval = minimumInterval
+        self.maximumInterval = maximumInterval
+    }
+
+    /// Waits for this call's turn.
+    func waitForTurn(now: Date = Date()) async throws {
+        let slot = max(now, nextSlot)
+        nextSlot = slot.addingTimeInterval(interval)
+        let wait = slot.timeIntervalSince(now)
+        if wait > 0 { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+    }
+
+    func recordSuccess() {
+        successesSinceChange += 1
+        guard successesSinceChange >= Self.successesBeforeSpeedingUp else { return }
+        successesSinceChange = 0
+        interval = max(minimumInterval, interval * 0.8)
+    }
+
+    func recordRateLimited(now: Date = Date()) {
+        successesSinceChange = 0
+        interval = min(maximumInterval, interval * 2)
+        nextSlot = max(nextSlot, now.addingTimeInterval(interval))
+    }
+}
+
 protocol FileUploadTransport: Sendable {
     var continuesAfterProcessExit: Bool { get }
     func upload(_ request: URLRequest, fromFile file: URL, transferID: UUID,
@@ -423,9 +515,18 @@ actor GPMCClient {
         "x-goog-ext-174067345-bin": "CgIIAg==",
     ]
     private func rpc(_ method: String, body: Data, ext: Bool = false, operation: String? = nil) async throws -> Data {
-        try await request(URL(string: "https://photosdata-pa.googleapis.com/6439526531001121323/" + method)!,
-                          body: body, headers: ext ? Self.extHeaders : [:],
-                          operation: operation ?? (method == Self.commitMethod ? "finalization" : "duplicate check")).0
+        let pacer = RequestPacer.photosRPC
+        try await pacer.waitForTurn()
+        do {
+            let data = try await request(URL(string: "https://photosdata-pa.googleapis.com/6439526531001121323/" + method)!,
+                                         body: body, headers: ext ? Self.extHeaders : [:],
+                                         operation: operation ?? (method == Self.commitMethod ? "finalization" : "duplicate check")).0
+            await pacer.recordSuccess()
+            return data
+        } catch let error as GPMCError where error.kind == .server(429) {
+            await pacer.recordRateLimited()
+            throw error
+        }
     }
 
     /// The upload device the commit and album calls declare: field 3 model,
@@ -616,9 +717,19 @@ actor GPMCClient {
         networkPolicy.apply(to: &request)
         let total = prepared.byteCount
         phase(.sending(sent: 0, total: total))
-        let transport: any FileUploadTransport = foreground ? ForegroundFileUploadTransport(session: session) : fileUploadTransport
-        let result = try await transport.upload(request, fromFile: file, transferID: transferID) { sent, expected in
+        let report: @Sendable (Int64, Int64) -> Void = { sent, expected in
             phase(.sending(sent: sent, total: expected > 0 ? expected : total))
+        }
+        let useForeground = foreground || BackgroundTransferAvailability.isUnavailable
+        let transport: any FileUploadTransport = useForeground ? ForegroundFileUploadTransport(session: session) : fileUploadTransport
+        let result: FileUploadResult
+        do {
+            result = try await transport.upload(request, fromFile: file, transferID: transferID, progress: report)
+        } catch is BackgroundSessionUnavailableError {
+            // iOS will not run background sessions for this app. Send the same
+            // file through a normal session rather than failing the item.
+            result = try await ForegroundFileUploadTransport(session: session)
+                .upload(request, fromFile: file, transferID: transferID, progress: report)
         }
         let (receipt, _) = try checked(result.data, result.response, operation: "file transfer")
         try Self.validateReceipt(receipt)
@@ -711,7 +822,9 @@ actor GPMCClient {
         await fileUploadTransport.cancel(transferID: transferID)
     }
 
-    var usesBackgroundFileTransfers: Bool { fileUploadTransport.continuesAfterProcessExit }
+    var usesBackgroundFileTransfers: Bool {
+        fileUploadTransport.continuesAfterProcessExit && !BackgroundTransferAvailability.isUnavailable
+    }
 
     /// Convenience orchestration retained for callers and the existing protocol-
     /// based test suite. Production's PhotosUploader persists each boundary.

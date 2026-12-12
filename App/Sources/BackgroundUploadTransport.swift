@@ -458,7 +458,20 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
         guard !continuations.isEmpty else { return }
 
         let outcome: Result<FileUploadResult, Error>
-        if stored.errorCode == NSURLErrorCancelled {
+        if BackgroundTransferAvailability.meansSessionUnusable(stored.errorCode) {
+            // Not this item's failure: iOS will not run background sessions
+            // for this app. Drop the stored result so it is not replayed, and
+            // let the client send the file through a normal session.
+            try? FileManager.default.removeItem(at: resultURL(for: transferID))
+            if BackgroundTransferAvailability.markUnavailable() {
+                DiagnosticEventLog.shared.record(
+                    "transport",
+                    "iOS will not run background uploads for this copy of the app (URLError \(stored.errorCode ?? 0)), which happens when it runs inside another app such as LiveContainer. Uploads now use a normal connection and continue only while the app is open or kept running",
+                    level: .warning
+                )
+            }
+            outcome = .failure(BackgroundSessionUnavailableError())
+        } else if stored.errorCode == NSURLErrorCancelled {
             outcome = .failure(CancellationError())
         } else if let detail = stored.errorDescription {
             outcome = .failure(GPMCError(kind: .transport,
@@ -571,7 +584,8 @@ extension BackgroundFileUploadTransport: URLSessionDataDelegate, URLSessionTaskD
         lock.unlock()
         // Successes are summarised when iOS finishes delivering; one entry per
         // photo would crowd a large backup's failures out of the timeline.
-        if !succeeded, urlError?.code != .cancelled {
+        if !succeeded, urlError?.code != .cancelled,
+           !BackgroundTransferAvailability.meansSessionUnusable(urlError?.errorCode) {
             let what = error.map { GPMCError.describeTransport($0) + (urlError.map { " (URLError \($0.errorCode))" } ?? "") }
                 ?? "Google answered HTTP \(http?.statusCode.description ?? "without a status")"
             DiagnosticEventLog.shared.record(
